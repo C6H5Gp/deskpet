@@ -37,30 +37,15 @@
       cursor: grabbing;
     }
     /*
-     * 仅 html.deskpet-reveal（点击穿透开启）时生效。
-     * 遮罩 alpha：中心 0（看见下层桌面）→ 半径处 1（角色完全不透明），半径外保持不透明。
-     * 坐标是视口 CSS 像素，由 desktop-init.js 写入 --deskpet-reveal-x/y。
+     * 仅 html.deskpet-fade（点击穿透开启）时生效。
+     * 光标越靠近窗口中心整窗越透明，离得越远越实；desktop-init.js 每帧写入 --deskpet-fade。
      */
-    html.deskpet-reveal body {
-      --deskpet-reveal-r: 70px;
-      -webkit-mask-image: radial-gradient(
-        circle var(--deskpet-reveal-r) at var(--deskpet-reveal-x, -10000px) var(--deskpet-reveal-y, -10000px),
-        rgba(0, 0, 0, 0) 0%,
-        rgba(0, 0, 0, 0) 45%,
-        rgba(0, 0, 0, 1) 78%,
-        rgba(0, 0, 0, 1) 100%
-      );
-      mask-image: radial-gradient(
-        circle var(--deskpet-reveal-r) at var(--deskpet-reveal-x, -10000px) var(--deskpet-reveal-y, -10000px),
-        rgba(0, 0, 0, 0) 0%,
-        rgba(0, 0, 0, 0) 45%,
-        rgba(0, 0, 0, 1) 78%,
-        rgba(0, 0, 0, 1) 100%
-      );
-      -webkit-mask-repeat: no-repeat;
-      mask-repeat: no-repeat;
-      -webkit-mask-mode: alpha;
-      mask-mode: alpha;
+    html.deskpet-fade {
+      --deskpet-fade: 1;
+    }
+    html.deskpet-fade body {
+      opacity: var(--deskpet-fade);
+      will-change: opacity;
     }
   </style>
 </head>

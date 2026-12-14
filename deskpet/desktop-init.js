@@ -1,74 +1,100 @@
-﻿/**
+/**
  * Electron 桌宠初始化：按包围盒缩放并贴齐窗口右下，避免角色往中间缩
  */
 (function () {
   const FIT_PADDING = 16;
 
-  /** 穿透开启时，光标周围桌面透视半径（CSS 像素）。v1 常量，无设置页。 */
-  const REVEAL_RADIUS_PX = 70;
+  /**
+   * 整窗透明参数：鼠标越靠近窗口中心，整窗越透明；离得越远越实。
+   * 距离按窗口客户区 CSS 像素算；DOM mousemove 与主进程光标两路都换算成同一坐标系。
+   */
+  const FADE = {
+    fadedWithinPx: 70,    // 中心 70px 内：最淡
+    opaqueBeyondPx: 380,  // 超过 380px：完全不透明（窗口半对角线约 452px）
+    minOpacity: 0.18,     // 贴中心时的整窗不透明度
+    easeMs: 90,           // 跟随时间常数，抹平 30fps 光标台阶
+    writeStep: 0.004,     // 变化小于此值不写样式，减少 style recalc
+  };
+
+  /** 距离 → 目标整窗不透明度：贴中心最淡，远离全实（smoothstep，两端各有平台） */
+  function fadeTargetAlpha(distPx) {
+    const span = Math.max(1, FADE.opaqueBeyondPx - FADE.fadedWithinPx);
+    let t = (distPx - FADE.fadedWithinPx) / span;
+    if (!(t > 0)) return FADE.minOpacity;
+    if (t >= 1) return 1;
+    t = t * t * (3 - 2 * t);
+    return FADE.minOpacity + (1 - FADE.minOpacity) * t;
+  }
 
   /**
-   * 点击穿透开启时，用 CSS 径向遮罩在光标处镂空角色：
-   * 中心完全透明，向外线性渐变到不透明。关闭穿透时立刻去掉遮罩。
-   * 位置优先用转发来的 mousemove（rAF 合并），窗口外用主进程全局光标补齐。
+   * 整窗透明：点击穿透开启时，光标越靠近窗口中心整窗越透明，离得越远越实。
+   * 光标位置优先用转发来的 mousemove，窗口外用主进程全局光标补齐。
    */
-  function setupDesktopReveal() {
+  function setupWindowFade() {
     const api = window.deskpet;
     if (!api || !api.onCursor || !api.onClickThrough || !api.getClickThrough) return;
 
     const root = document.documentElement;
-    root.style.setProperty('--deskpet-reveal-r', REVEAL_RADIUS_PX + 'px');
-
     let enabled = false;
     let localX = NaN;
     let localY = NaN;
-    let appliedX = NaN;
-    let appliedY = NaN;
+    let alpha = 1;
+    let applied = NaN;
     let raf = 0;
+    let lastTick = 0;
     let lastDomMove = 0;
     /** getClickThrough 返回前若已收到托盘事件，丢弃过期的初始值 */
     let clickThroughRev = 0;
 
-    function applyPosition() {
-      raf = 0;
-      if (!enabled) return;
-      if (!Number.isFinite(localX) || !Number.isFinite(localY)) return;
-      const x = Math.round(localX * 10) / 10;
-      const y = Math.round(localY * 10) / 10;
-      if (x === appliedX && y === appliedY) return;
-      appliedX = x;
-      appliedY = y;
-      root.style.setProperty('--deskpet-reveal-x', x + 'px');
-      root.style.setProperty('--deskpet-reveal-y', y + 'px');
+    function writeAlpha(value) {
+      if (Math.abs(value - applied) < FADE.writeStep) return;
+      applied = value;
+      root.style.setProperty('--deskpet-fade', value.toFixed(3));
     }
 
-    function schedule() {
-      if (!enabled || raf) return;
-      raf = requestAnimationFrame(applyPosition);
+    function tick(now) {
+      raf = requestAnimationFrame(tick);
+      const dt = lastTick ? Math.min(64, Math.max(0, now - lastTick)) : 16;
+      lastTick = now;
+      if (document.hidden) return;
+      if (!Number.isFinite(localX) || !Number.isFinite(localY)) return;
+      const cx = (window.innerWidth || 0) / 2;
+      const cy = (window.innerHeight || 0) / 2;
+      if (!(cx > 0) || !(cy > 0)) return;
+      const target = fadeTargetAlpha(Math.hypot(localX - cx, localY - cy));
+      alpha += (target - alpha) * (1 - Math.exp(-dt / FADE.easeMs));
+      if (target === 1 && alpha > 0.999) alpha = 1;
+      writeAlpha(alpha);
     }
 
     function setLocal(x, y) {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
       localX = x;
       localY = y;
-      schedule();
     }
 
     function setEnabled(on) {
       clickThroughRev += 1;
-      enabled = !!on;
+      const next = !!on;
+      if (next === enabled) return;
+      enabled = next;
       if (!enabled) {
         if (raf) {
           cancelAnimationFrame(raf);
           raf = 0;
         }
-        root.classList.remove('deskpet-reveal');
-        appliedX = NaN;
-        appliedY = NaN;
+        lastTick = 0;
+        alpha = 1;
+        applied = NaN;
+        root.classList.remove('deskpet-fade');
+        root.style.removeProperty('--deskpet-fade');
         return;
       }
-      root.classList.add('deskpet-reveal');
-      schedule();
+      root.classList.add('deskpet-fade');
+      if (!raf) {
+        lastTick = 0;
+        raf = requestAnimationFrame(tick);
+      }
     }
 
     api.onClickThrough((payload) => {
@@ -98,7 +124,7 @@
     }).catch(() => {});
   }
 
-  setupDesktopReveal();
+  setupWindowFade();
 
   function fillContainer() {
     const container = document.getElementById('live2d-widget-container');
