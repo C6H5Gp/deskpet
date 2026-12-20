@@ -1,6 +1,6 @@
 {
   "name": "deskpet",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Live2D desktop pet",
   "author": "deskpet",
   "main": "electron/main.js",
