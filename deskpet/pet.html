@@ -39,13 +39,14 @@
     /*
      * 仅 html.deskpet-fade（点击穿透开启）时生效。
      * 光标越靠近窗口中心整窗越透明，离得越远越实；desktop-init.js 每帧写入 --deskpet-fade。
+     * 透明度直接落在 canvas 层：canvas 是页面唯一可见内容，视觉等价，
+     * 且不再为 body 额外生成合成层（will-change 会常驻一层 640×640 表面）。
      */
     html.deskpet-fade {
       --deskpet-fade: 1;
     }
-    html.deskpet-fade body {
+    html.deskpet-fade #live2d-widget-canvas {
       opacity: var(--deskpet-fade);
-      will-change: opacity;
     }
   </style>
 </head>

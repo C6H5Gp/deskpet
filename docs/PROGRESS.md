@@ -35,6 +35,44 @@
 - 关闭穿透（托盘）→ 移除 `deskpet-fade` class，整窗立即回到 1.0。
 - 参数手感只改 `FADE`：`fadedWithinPx` / `opaqueBeyondPx` / `minOpacity`。
 
+## 显存 / GPU 占用治理
+
+更新：2026-12-21
+
+**现象**：v1.0.2 在空闲（没人动鼠标、无动作播放）时仍 60fps 持续渲染；GPU 进程常驻约 160MB，GPU 3D 引擎 15–26%，renderer 与 GPU 进程各约 13–33% 单核。
+
+**定位**：
+
+- 模型 `deskpet/model/pet.lpk`（`config.mlve` 里 `type: STD2_0`，文件名 seed = `hash(id + 文件名)` 的 LCG-XOR 加密）内 `model3.json` 引用两张图集：WebP **4096×4096**（RGBA 64MB）+ PNG **4096×2048**（RGBA 32MB），合计 96MB；而窗口只有 640×640（本机 DPI 96，canvas 也是 640×640）。
+- `deskpet/libs/lpkr.min.js` 的 `new PIXI.Application({...})` 没传 `autoStart:false`，Application 的 ticker 每帧 `render()`；`pixi-live2d-display` 的 `autoUpdate` 又挂在 `PIXI.Ticker.shared` 上跑 moc/physics；`electron/main.js` 是 `backgroundThrottling:false` → 两者叠加，永不空闲。
+- v1.0.2 的 fade 给 `body` 上了 `will-change: opacity`（常驻合成层）+ 常驻 rAF，进一步放大每帧整窗重合成。
+
+**改动**：
+
+- `deskpet/desktop-init.js`
+  - `applyTextureBudget()`：加载后按长边 2048 降采样模型纹理并 `destroy()` 旧 baseTexture；可用 `DESKPET_TEX_CAP` 覆盖（4096 = 关闭）。
+  - `setupIdlePause()`：空闲 3s 且 `motionManager.isFinished()` 时同时停 `app.ticker` 与 `PIXI.Ticker.shared`（`model.autoUpdate=false`），光标 / 点击 / 按键 / `playMotion` 唤醒；`app.ticker.maxFPS = 30`。
+  - fade 的 rAF 收敛后停帧，光标事件再续。
+- `deskpet/pet.html`：透明度从 `body` 挪到 `#live2d-widget-canvas`，去掉 `will-change`。
+- `electron/preload.js`：暴露 `deskpet.env.texCap`。
+- `electron/main.js`：光标 IPC 只在光标或窗口几何变化时发送（不再 30fps 空转）。
+- `scripts/gpu-probe.ps1`：按主进程 pid 圈进程树，采 GPU 内存 / 引擎利用率 / 各进程 CPU，用于 before-after。
+
+**验收（同机 A/B：开发版 + 独立 `--user-data-dir`，停帧后采 6s，两组各跑两轮）**：
+
+| 指标 | 4096（关闭降采样） | 2048（默认） |
+|---|---|---|
+| 纹理实际尺寸（CDP） | 4096×4096, 4096×2048 | 2048×2048, 2048×1024 |
+| GPU Local Usage | 186.3 / 186.8 MB | 153.0 / 153.6 MB |
+| GPU 进程工作集 | 289.2 / 289.4 MB | 186.3 / 216.2 MB |
+| 空闲 GPU 3D 引擎 | 0% | 0% |
+| 空闲 CPU（三进程合计） | 6.3% 单核 | 5.4–6.9% 单核 |
+
+- 停帧本身：旧版（持续渲染）引擎 26.5% → 停帧后 0%，三进程 CPU 33.2% → 5–7% 单核。
+- 纹理降采样：`GPU Local −33MB`、`GPU 进程工作集 −73～103MB`（`GPU Process Memory` 计数器本身有 ±20MB 抖动，以工作集为准）。
+- 视觉：2048 与 4096 同姿势截图无可辨差异（角色在 608×483 内渲染）。
+- 停帧/唤醒链路已用 CDP 验证：`started:false → 调用 __deskpetResume() → started:true`。
+
 ## 穿透时径向桌面透视（已作废）
 
 更新：2026-09-22，2026-12-14 被上一条取代

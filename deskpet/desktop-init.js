@@ -42,6 +42,7 @@
     let applied = NaN;
     let raf = 0;
     let lastTick = 0;
+    let lastCursorAt = 0;
     let lastDomMove = 0;
     /** getClickThrough 返回前若已收到托盘事件，丢弃过期的初始值 */
     let clickThroughRev = 0;
@@ -53,24 +54,39 @@
     }
 
     function tick(now) {
-      raf = requestAnimationFrame(tick);
+      raf = 0;
       const dt = lastTick ? Math.min(64, Math.max(0, now - lastTick)) : 16;
       lastTick = now;
-      if (document.hidden) return;
-      if (!Number.isFinite(localX) || !Number.isFinite(localY)) return;
-      const cx = (window.innerWidth || 0) / 2;
-      const cy = (window.innerHeight || 0) / 2;
-      if (!(cx > 0) || !(cy > 0)) return;
-      const target = fadeTargetAlpha(Math.hypot(localX - cx, localY - cy));
-      alpha += (target - alpha) * (1 - Math.exp(-dt / FADE.easeMs));
-      if (target === 1 && alpha > 0.999) alpha = 1;
-      writeAlpha(alpha);
+      if (enabled && !document.hidden) {
+        const cx = (window.innerWidth || 0) / 2;
+        const cy = (window.innerHeight || 0) / 2;
+        if (cx > 0 && cy > 0 && Number.isFinite(localX) && Number.isFinite(localY)) {
+          const target = fadeTargetAlpha(Math.hypot(localX - cx, localY - cy));
+          alpha += (target - alpha) * (1 - Math.exp(-dt / FADE.easeMs));
+          if (target === 1 && alpha > 0.999) alpha = 1;
+          writeAlpha(alpha);
+        }
+      }
+      // 光标静止且已收敛就停帧，下一次光标/窗口事件再续，省掉常驻 rAF
+      if (now - lastCursorAt < 400 || Math.abs(alpha - applied) > 0.002) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        lastTick = 0;
+      }
+    }
+
+    function schedule() {
+      if (!enabled || raf) return;
+      lastTick = 0;
+      raf = requestAnimationFrame(tick);
     }
 
     function setLocal(x, y) {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
       localX = x;
       localY = y;
+      lastCursorAt = performance.now();
+      schedule();
     }
 
     function setEnabled(on) {
@@ -91,11 +107,12 @@
         return;
       }
       root.classList.add('deskpet-fade');
-      if (!raf) {
-        lastTick = 0;
-        raf = requestAnimationFrame(tick);
-      }
+      schedule();
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) schedule();
+    });
 
     api.onClickThrough((payload) => {
       setEnabled(!!(payload && payload.enabled));
@@ -103,6 +120,7 @@
 
     api.onCursor((payload) => {
       if (!payload) return;
+      touchActivity();
       // 窗口内 mousemove 更跟手；刚收到 DOM 事件时忽略这帧 IPC，避免两路坐标来回跳
       if (performance.now() - lastDomMove < 50) return;
       setLocal(payload.x - payload.winX, payload.y - payload.winY);
@@ -112,6 +130,7 @@
       'mousemove',
       (ev) => {
         lastDomMove = performance.now();
+        touchActivity();
         setLocal(ev.clientX, ev.clientY);
       },
       { passive: true, capture: true }
@@ -137,6 +156,71 @@
       canvas.style.cssText =
         'width:100%;height:100%;pointer-events:auto;display:block;touch-action:none;cursor:grab;';
     }
+  }
+
+  /** 纹理长边上限（像素）。模型自带 4096 级图集，640 窗口用不到；2048 后两张图集合计约 24MB。 */
+  const TEX_CAP_DEFAULT = 2048;
+
+  /** 渲染层调参入口（electron/preload.js 暴露 deskpet.env；缺省走代码常量） */
+  function envNumber(key, fallback) {
+    const api = window.deskpet;
+    const v = api && api.env ? api.env[key] : undefined;
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : fallback;
+  }
+
+  /**
+   * 按长边上限降采样模型纹理，并释放旧 baseTexture 的 GL 纹理。
+   * 纹理来自 LPK 解出的 data URL 图像（同源），canvas 不会被污染。
+   * @returns {number} 省下的字节数
+   */
+  function applyTextureBudget(widget) {
+    const PIXI = window.PIXI;
+    const model = widget && widget.model;
+    const list = model && Array.isArray(model.textures) ? model.textures.slice() : null;
+    if (!list || !list.length || !PIXI || !PIXI.Texture) return 0;
+
+    const cap = envNumber('texCap', TEX_CAP_DEFAULT);
+    let saved = 0;
+
+    for (let i = 0; i < list.length; i++) {
+      const tex = list[i];
+      const base = tex && tex.baseTexture;
+      const src = base && base.resource && base.resource.source;
+      const w = (src && (src.naturalWidth || src.width)) || 0;
+      const h = (src && (src.naturalHeight || src.height)) || 0;
+      if (!w || !h || Math.max(w, h) <= cap) continue;
+
+      const k = cap / Math.max(w, h);
+      const nw = Math.max(1, Math.round(w * k));
+      const nh = Math.max(1, Math.round(h * k));
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = nw;
+        canvas.height = nh;
+        canvas.getContext('2d').drawImage(src, 0, 0, nw, nh);
+        const shrunk = PIXI.Texture.from(canvas);
+        if (shrunk && shrunk.baseTexture) shrunk.baseTexture.resolution = 1;
+        list[i] = shrunk;
+        saved += (w * h - nw * nh) * 4;
+        try {
+          tex.destroy(true);
+        } catch (err) {
+          // 旧纹理回收失败不影响画面
+        }
+      } catch (err) {
+        console.warn('[deskpet] 纹理降采样失败 index=' + i, err);
+      }
+    }
+
+    model.textures = list;
+    const im = model.internalModel;
+    if (im && Array.isArray(im.textures) && im.textures.length === list.length) {
+      im.textures = list;
+    }
+    if (saved > 0) {
+      console.log('[deskpet] 纹理上限 ' + cap + 'px，省下 ' + (saved / 1048576).toFixed(1) + ' MB');
+    }
+    return saved;
   }
 
   /**
@@ -379,6 +463,83 @@
     });
   }
 
+  /** 空闲停帧参数 */
+  const IDLE = {
+    pauseAfterMs: 3000, // 最后一次交互后多久允许停帧
+    minUptimeMs: 5000,  // 启动后多久才允许停（等纹理/包围盒稳定）
+    tickMs: 500,        // 检查间隔
+  };
+
+  /** 唤醒渲染（光标/点击/按键调用）；未初始化时是空操作 */
+  function touchActivity() {
+    if (typeof window.__deskpetResume === 'function') window.__deskpetResume();
+  }
+
+  /**
+   * 空闲时停掉渲染循环。
+   * pixi 的 Application.ticker 负责 render，Live2DModel.autoUpdate 挂在
+   * PIXI.Ticker.shared 上负责 moc/physics，两个都停才是真正的零帧。
+   */
+  function setupIdlePause(widget) {
+    const app = widget && widget.app;
+    const model = widget && widget.model;
+    if (!app || !app.ticker) return;
+
+    const PIXI = window.PIXI;
+    const shared = PIXI && PIXI.Ticker ? PIXI.Ticker.shared : null;
+    const born = performance.now();
+    let lastActive = born;
+    let paused = false;
+
+    function animating() {
+      const mm = model && model.internalModel && model.internalModel.motionManager;
+      if (!mm || typeof mm.isFinished !== 'function') return true; // 拿不到播放状态就不停
+      try {
+        return !mm.isFinished();
+      } catch (err) {
+        return true;
+      }
+    }
+
+    function resume() {
+      lastActive = performance.now();
+      if (!paused) return;
+      paused = false;
+      try { if (shared) shared.start(); } catch (err) { /* ignore */ }
+      try { model.autoUpdate = true; } catch (err) { /* ignore */ }
+      app.ticker.start();
+    }
+
+    function pause() {
+      if (paused) return;
+      paused = true;
+      try { model.autoUpdate = false; } catch (err) { /* ignore */ }
+      app.ticker.stop();
+      try { if (shared) shared.stop(); } catch (err) { /* ignore */ }
+    }
+
+    // 动起来时也只要一半帧率
+    app.ticker.maxFPS = 30;
+
+    const playMotion = widget.playMotion;
+    if (typeof playMotion === 'function') {
+      widget.playMotion = function () {
+        resume();
+        return playMotion.apply(widget, arguments);
+      };
+    }
+    window.addEventListener('pointerdown', resume, true);
+    window.__deskpetResume = resume;
+
+    setInterval(function () {
+      if (paused) return;
+      if (performance.now() - born < IDLE.minUptimeMs) return;
+      if (performance.now() - lastActive < IDLE.pauseAfterMs) return;
+      if (animating()) return;
+      pause();
+    }, IDLE.tickMs);
+  }
+
   function start() {
     if (typeof Live2DWidget === 'undefined' || !Live2DWidget.init) {
       console.error('Live2DWidget 未加载');
@@ -431,10 +592,13 @@
     Live2DWidget.init(widgetOptions)
       .then((widget) => {
         fillContainer();
+        // 先把 4096 级图集降到窗口够用的尺寸，再测包围盒（渲染一次就会上传纹理）
+        applyTextureBudget(widget);
         // 等一帧再测量，确保纹理与 bounds 就绪
         fitModelToViewWithRetry(widget, 0);
         setupScreenTracking(widget);
         setupInputReaction(widget);
+        setupIdlePause(widget);
         window.__deskpetWidget = widget;
       })
       .catch((err) => {

@@ -53,4 +53,11 @@ contextBridge.exposeInMainWorld('deskpet', {
   },
   /** @returns {Promise<boolean>} */
   getClickThrough: () => ipcRenderer.invoke('pet:get-click-through'),
+  /**
+   * 渲染层调参入口（本机 A/B 调试用，缺省走渲染侧常量）
+   * DESKPET_TEX_CAP=4096 关闭纹理降采样；不设或 2048 走默认
+   */
+  env: {
+    texCap: Number(process.env.DESKPET_TEX_CAP) || 0,
+  },
 });

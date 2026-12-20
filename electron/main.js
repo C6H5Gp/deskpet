@@ -36,6 +36,9 @@ let hitBounds = null;
 /** 全屏光标跟踪定时器 */
 let cursorTrackTimer = null;
 
+/** 上一次发给渲染进程的光标快照：只在变化时发，避免 30fps 空转 IPC */
+let lastCursorPayload = null;
+
 /** 全局键鼠轮询定时器 */
 let inputTrackTimer = null;
 
@@ -219,6 +222,7 @@ function stopCursorTracking() {
     clearInterval(cursorTrackTimer);
     cursorTrackTimer = null;
   }
+  lastCursorPayload = null;
 }
 
 function initKeyApi() {
@@ -307,7 +311,8 @@ function startCursorTracking() {
     const bounds = mainWindow.getBounds();
     const display = screen.getDisplayNearestPoint(cursor);
     const area = display.bounds;
-    mainWindow.webContents.send('pet:cursor', {
+
+    const payload = {
       x: cursor.x,
       y: cursor.y,
       winX: bounds.x,
@@ -318,7 +323,24 @@ function startCursorTracking() {
       screenY: area.y,
       screenW: area.width,
       screenH: area.height,
-    });
+    };
+    const last = lastCursorPayload;
+    if (
+      !last ||
+      last.x !== payload.x ||
+      last.y !== payload.y ||
+      last.winX !== payload.winX ||
+      last.winY !== payload.winY ||
+      last.winW !== payload.winW ||
+      last.winH !== payload.winH ||
+      last.screenX !== payload.screenX ||
+      last.screenY !== payload.screenY ||
+      last.screenW !== payload.screenW ||
+      last.screenH !== payload.screenH
+    ) {
+      lastCursorPayload = payload;
+      mainWindow.webContents.send('pet:cursor', payload);
+    }
 
     // 点击穿透开启时：整窗（含本体）穿透；关闭则整窗接收鼠标
     if (settings.clickThrough && !dragState) {
