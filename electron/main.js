@@ -39,6 +39,13 @@ let cursorTrackTimer = null;
 /** 上一次发给渲染进程的光标快照：只在变化时发，避免 30fps 空转 IPC */
 let lastCursorPayload = null;
 
+/**
+ * 光标离窗口中心超过这个距离就停止发送 pet:cursor。
+ * 渲染端的渲染唤醒 / 视线跟随 / fade 全部依赖这帧 IPC，断了就是真零帧。
+ * 比渲染侧的 NEAR.renderPx(700) 略大，留出迟滞。
+ */
+const CURSOR_NEAR_PX = 900;
+
 /** 全局键鼠轮询定时器 */
 let inputTrackTimer = null;
 
@@ -325,7 +332,14 @@ function startCursorTracking() {
       screenH: area.height,
     };
     const last = lastCursorPayload;
-    if (
+    // 远离桌宠时干脆不发：渲染端的唤醒、视线、fade 都靠这帧 IPC，断了就是真零帧。
+    // 保留拖动状态下的发送，避免拖拽跟随被门控掐断。
+    const centerX = bounds.x + bounds.width / 2;
+    const centerY = bounds.y + bounds.height / 2;
+    const far = !dragState && Math.hypot(cursor.x - centerX, cursor.y - centerY) > CURSOR_NEAR_PX;
+    if (far) {
+      lastCursorPayload = null; // 回到范围内时强制补发一帧
+    } else if (
       !last ||
       last.x !== payload.x ||
       last.y !== payload.y ||
@@ -433,7 +447,10 @@ let ignoringMouse = null;
 
 /**
  * 设置鼠标穿透。
- * 开启：整窗忽略鼠标（点击落到下层）。forward:true 仍把 mousemove 送进页面，径向透视靠它跟光标。
+ * 开启：整窗忽略鼠标（点击落到下层）。不开 forward —— 光标位置由主进程 33ms 轮询
+ * 经 pet:cursor 送进渲染进程，页面不需要 DOM mousemove；forward 会额外启用
+ * Electron 的鼠标转发路径（SetForwardMouseMessages），每次鼠标移动都要在浏览器进程里
+ * 造一条消息，对「只跟随光标」的用法是纯开销。
  * 关闭：恢复接收鼠标，点击与拖动按原逻辑工作。
  * 拖动本身由主进程全局左键轮询完成，不依赖透明像素能否收到 DOM 事件。
  */
@@ -443,8 +460,7 @@ function setMouseIgnore(ignore) {
   if (ignoringMouse === next) return;
   ignoringMouse = next;
   if (next) {
-    // forward:true：穿透时页面仍能收到 mousemove（径向透视）。点击不会进页面。
-    mainWindow.setIgnoreMouseEvents(true, { forward: true });
+    mainWindow.setIgnoreMouseEvents(true);
   } else {
     mainWindow.setIgnoreMouseEvents(false);
   }
@@ -548,7 +564,8 @@ function startVisibilityWatch() {
       ensureMainWindowShown(false);
       return;
     }
-    // 仍可见时定期重申置顶与不透明；opacity 异常则强制复位
+    // 仍可见时定期校准置顶与不透明；只在状态不符时重申，
+    // 避免每 800ms 无条件触发一次 Z 序 / 分层表面更新
     try {
       let opacity = 1;
       try {
@@ -560,8 +577,13 @@ function startVisibilityWatch() {
         appendLog(`visibilityWatch: weird opacity=${opacity} → reset 1`);
         mainWindow.setOpacity(1);
       }
-      mainWindow.setAlwaysOnTop(true, 'screen-saver');
-      mainWindow.setOpacity(1);
+      let onTop = true;
+      try {
+        onTop = mainWindow.isAlwaysOnTop();
+      } catch {
+        onTop = true;
+      }
+      if (!onTop) mainWindow.setAlwaysOnTop(true, 'screen-saver');
     } catch {
       // 忽略
     }

@@ -27,6 +27,26 @@
   }
 
   /**
+   * 距离门控：光标离窗口中心多远才值得动。
+   * - renderPx：超过它完全不唤醒渲染（视线也不更新）——鼠标在屏幕别处移动时桌宠保持零帧
+   * - fadePx：超过它整窗恒为 1，不再逐帧写样式
+   * 窗口 640×640，半对角线约 452px；700 大致是「光标出现在桌宠附近一圈」。
+   */
+  const NEAR = {
+    renderPx: 700,
+    fadePx: 450,
+  };
+
+  /** 光标在窗口客户区里的坐标 → 到窗口中心的距离（px） */
+  function cursorDistance(localX, localY) {
+    const cx = (window.innerWidth || 0) / 2;
+    const cy = (window.innerHeight || 0) / 2;
+    if (!(cx > 0) || !(cy > 0)) return 0;
+    if (!Number.isFinite(localX) || !Number.isFinite(localY)) return 0;
+    return Math.hypot(localX - cx, localY - cy);
+  }
+
+  /**
    * 整窗透明：点击穿透开启时，光标越靠近窗口中心整窗越透明，离得越远越实。
    * 光标位置优先用转发来的 mousemove，窗口外用主进程全局光标补齐。
    */
@@ -47,10 +67,15 @@
     /** getClickThrough 返回前若已收到托盘事件，丢弃过期的初始值 */
     let clickThroughRev = 0;
 
+    /** CSS 变量写在 canvas 上：只让这一个节点失效，不再每帧 recalc 整棵树 */
+    function fadeTarget() {
+      return document.getElementById('live2d-widget-canvas') || root;
+    }
+
     function writeAlpha(value) {
       if (Math.abs(value - applied) < FADE.writeStep) return;
       applied = value;
-      root.style.setProperty('--deskpet-fade', value.toFixed(3));
+      fadeTarget().style.setProperty('--deskpet-fade', value.toFixed(3));
     }
 
     function tick(now) {
@@ -104,6 +129,7 @@
         applied = NaN;
         root.classList.remove('deskpet-fade');
         root.style.removeProperty('--deskpet-fade');
+        fadeTarget().style.removeProperty('--deskpet-fade');
         return;
       }
       root.classList.add('deskpet-fade');
@@ -120,10 +146,30 @@
 
     api.onCursor((payload) => {
       if (!payload) return;
-      touchActivity();
+      const lx = payload.x - payload.winX;
+      const ly = payload.y - payload.winY;
+      const dist = cursorDistance(lx, ly);
+
+      // 远离窗口：整窗本该是 1，写一次就停，不唤醒渲染、不跑 rAF
+      if (dist > NEAR.fadePx) {
+        if (enabled) {
+          alpha = 1;
+          writeAlpha(1);
+          if (raf) {
+            cancelAnimationFrame(raf);
+            raf = 0;
+          }
+          lastTick = 0;
+        }
+        return;
+      }
+
+      // 只有靠近到能看清的范围才唤醒渲染（视线跟随也在这个范围里）
+      if (dist <= NEAR.renderPx) touchActivity();
+
       // 窗口内 mousemove 更跟手；刚收到 DOM 事件时忽略这帧 IPC，避免两路坐标来回跳
       if (performance.now() - lastDomMove < 50) return;
-      setLocal(payload.x - payload.winX, payload.y - payload.winY);
+      setLocal(lx, ly);
     });
 
     window.addEventListener(
@@ -346,6 +392,11 @@
 
     let boundsTick = 0;
     api.onCursor((payload) => {
+      if (!payload) return;
+      // 远离桌宠：不更新视线、也不重算包围盒（省掉每 6 帧一次的 getBounds）
+      if (cursorDistance(payload.x - payload.winX, payload.y - payload.winY) > NEAR.renderPx) {
+        return;
+      }
       // 动作会微变包围盒，隔几帧同步一次即可
       if (boundsTick % 6 === 0) {
         reportHitBounds(widget);
