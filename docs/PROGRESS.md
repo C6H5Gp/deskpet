@@ -35,6 +35,35 @@
 - 关闭穿透（托盘）→ 移除 `deskpet-fade` class，整窗立即回到 1.0。
 - 参数手感只改 `FADE`：`fadedWithinPx` / `opaqueBeyondPx` / `minOpacity`。
 
+## 按光标距离唤醒渲染（v1.0.4）
+
+更新：2026-12-21
+
+**现象**：v1.0.3 之后用户反馈整机仍卡，隐藏桌宠后好转。
+
+**实测（v1.0.3 运行中，桌宠可见）**：
+
+- 桌宠自身 GPU 引擎：60 秒 27 次采样、5 分钟 136 次采样，**全部 0.0%**（停帧有效）。
+- 同期 DWM p50 23.5%→27.2%、系统总 GPU ≈50–55%（Edge 15–37% + 动态壁纸 6–25% + DWM 为主）。
+- 对照：窗口 95% 移出屏幕 DWM 23.2 / 总量 49.0%，缩到 320×320 无变化（22.8 / 23.7），全尺寸可见 24.5 / 49.7 —— **空载时桌宠的存在感约 1 个百分点**。
+- 真正的持续开销：`desktop-init.js` 的 `api.onCursor` 每帧都调 `touchActivity()`，**鼠标在屏幕任何位置移动都会让渲染进程 30fps 跑**（并更新视线）；fade 的 CSS 变量每帧写在 `documentElement` 上；主进程 33ms 无条件发 `pet:cursor`。
+
+**改动（提交 67177d1）**：
+
+- `deskpet/desktop-init.js`：`NEAR.renderPx = 700` / `NEAR.fadePx = 450` 距离门控 —— 远离时不唤醒 ticker、不更新视线、不重算包围盒；fade 的 CSS 变量改写到 `#live2d-widget-canvas` 上；远离时写一次 1.0 就停 rAF。
+- `electron/main.js`：光标离窗口中心 >`CURSOR_NEAR_PX`(900) 时**停止发送** `pet:cursor`，回到范围内立即补发；800ms 看门狗改成状态不符才重申置顶；穿透去掉 `forward:true`（光标位置本就由主进程轮询提供，那套鼠标转发是纯开销）。
+
+**验证（开发版 + CDP，全程没有动真实光标）**：
+
+| 状态 | 结果 |
+|---|---|
+| 窗口在右下，光标距中心 2200px | `deskpet.onCursor` 回调 **0 次**，ticker `false` |
+| 把窗口移到光标旁边（距中心 320px） | 500ms 内 ticker `true`、opacity **0.922**（与曲线一致）、IPC 1 帧 |
+| 光标不动等 5 秒 | ticker 回到 `false` |
+| 移回右下 | IPC 不再增加 |
+
+**发布**：v1.0.4（Release run 50660067155），已静默装到本机；上一版备份 `%TEMP%\deskpet-app-backup-103-20261221020129`。
+
 ## 显存 / GPU 占用治理
 
 更新：2026-12-21
